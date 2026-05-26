@@ -31,6 +31,8 @@
 #include "events.h"
 // resolve_regex_cnames()
 #include "regex_r.h"
+// DNSMASQ_CUSTOM_LIST, DNSMASQ_CUSTOM_LIST_LEGACY
+#include "config/dnsmasq_config.h"
 // statis_assert()
 #include <assert.h>
 // TCP_MAX_QUERIES
@@ -730,6 +732,80 @@ bool resolveHostname(const int sock, const bool tcp, struct sockaddr_in *dest,
 	return ngethostbyname(sock, tcp, dest, hostn, inaddr, addr, truncated);
 }
 
+// Look up a hostname from local hosts files (custom.list, /etc/hosts)
+// This provides a direct fallback when PTR queries fail, which commonly
+// happens for overlay network IPs (Tailscale, WireGuard, etc.) that are
+// added to custom.list but whose PTR records may not be available via the
+// upstream resolver (e.g., Unbound doesn't know about Pi-hole's custom entries)
+static bool getNameFromHostsFile(char *hostname, const char *ipaddr)
+{
+	// Files to check, in order of priority
+	const char *hosts_files[] = {
+		DNSMASQ_CUSTOM_LIST,
+		DNSMASQ_CUSTOM_LIST_LEGACY,
+		"/etc/hosts",
+		NULL
+	};
+
+	const size_t iplen = strlen(ipaddr);
+
+	for(int i = 0; hosts_files[i] != NULL; i++)
+	{
+		FILE *fp = fopen(hosts_files[i], "r");
+		if(fp == NULL)
+			continue;
+
+		char line[1024];
+		while(fgets(line, sizeof(line), fp) != NULL)
+		{
+			// Skip comments and empty lines
+			if(line[0] == '#' || line[0] == '\n' || line[0] == '\0')
+				continue;
+
+			// Remove trailing newline
+			size_t len = strlen(line);
+			if(len > 0 && line[len-1] == '\n')
+				line[--len] = '\0';
+
+			// hosts format: "IP HOSTNAME [HOSTNAME ...]"
+			// Match the IP at the start of the line
+			if(strncmp(line, ipaddr, iplen) != 0)
+				continue;
+
+			// Ensure the character after the IP is whitespace
+			if(line[iplen] != ' ' && line[iplen] != '\t')
+				continue;
+
+			// Extract the first hostname after the IP
+			char *name_start = line + iplen;
+			while(*name_start == ' ' || *name_start == '\t')
+				name_start++;
+
+			if(*name_start == '\0')
+				continue;
+
+			// Find the end of the hostname (stop at whitespace)
+			char *name_end = name_start;
+			while(*name_end != '\0' && *name_end != ' ' && *name_end != '\t')
+				name_end++;
+			*name_end = '\0';
+
+			// Validate and copy
+			if(valid_hostname(name_start, ipaddr))
+			{
+				strncpy(hostname, name_start, MAXDOMAINLEN - 1);
+				hostname[MAXDOMAINLEN - 1] = '\0';
+				fclose(fp);
+				log_debug(DEBUG_RESOLVER, " ---> \"%s\" (from hosts file %s)", hostname, hosts_files[i]);
+				return true;
+			}
+		}
+		fclose(fp);
+	}
+
+	return false;
+}
+
 // Resolve upstream destination host names
 static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest,
                                     size_t ippos, size_t oldnamepos, bool *success)
@@ -775,9 +851,17 @@ static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest
 			log_warn("Unable to create TCP socket for DNS resolution");
 	}
 
-	// If no hostname was found, try to obtain hostname from the network table
+	// If no hostname was found via PTR, try local hosts files directly.
+	// This catches overlay network IPs (Tailscale, WireGuard, etc.) added
+	// to custom.list whose PTR records may not reach the upstream resolver.
+	if(newname[0] == '\0')
+	{
+		getNameFromHostsFile(newname, ipaddr);
+	}
+
+	// If still no hostname, try to obtain hostname from the network table
 	// This may be disabled due to a user setting
-	if(!resolved && config.resolver.networkNames.v.b)
+	if(newname[0] == '\0' && config.resolver.networkNames.v.b)
 	{
 		if(getNameFromIP(NULL, newname, ipaddr))
 			log_debug(DEBUG_RESOLVER, " ---> \"%s\" (provided by database)", newname);
@@ -804,7 +888,8 @@ static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest
 }
 
 // Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// Returns true if any active clients remain without a resolved hostname
+static bool resolveClients(const bool onlynew, const bool force_refreshing)
 {
 	const double now = double_time();
 	// Lock counter access here, we use a copy in the following loop
@@ -822,6 +907,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 	}
 
 	unsigned int skipped = 0;
+	unsigned int unresolved = 0;
 	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
 	{
 		// Memory access needs to get locked
@@ -968,6 +1054,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// Mark entry as not new
 		client->flags.new = false;
 
+		// Track clients that remain without a hostname for faster retry
+		if(newnamepos == 0)
+			unresolved++;
+
 		log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" is new", getstr(ippos), getstr(newnamepos));
 
 		unlock_shm();
@@ -976,8 +1066,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 	// Close socket
 	close(udp_sock);
 
-	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved",
-	          clientscount - skipped, clientscount);
+	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved (%u unresolved)",
+	          clientscount - skipped, clientscount, unresolved);
+
+	return unresolved > 0;
 }
 
 // Resolve upstream destination host names
@@ -1106,6 +1198,9 @@ void *DNSclient_thread(void *val)
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);
 
+	// Track whether we have unresolved clients that need faster retries
+	bool have_unresolved_clients = false;
+
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
@@ -1116,7 +1211,7 @@ void *DNSclient_thread(void *val)
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
+			have_unresolved_clients = resolveClients(true, false);
 			// Try to resolve new upstream destination host names
 			// (onlynew=true)
 			resolveUpstreams(true);
@@ -1135,6 +1230,16 @@ void *DNSclient_thread(void *val)
 			set_event(RERESOLVE_HOSTNAMES);      // done below
 		}
 
+		// If we have clients without hostnames (e.g., overlay network
+		// IPs whose custom.list entries weren't ready at first query),
+		// retry more frequently (every 5 minutes instead of hourly)
+		if(resolver_ready && have_unresolved_clients &&
+		   (time(NULL) % RERESOLVE_UNRESOLVED_INTERVAL == 0))
+		{
+			log_debug(DEBUG_RESOLVER, "Retrying unresolved client hostnames (fast retry)");
+			set_event(RERESOLVE_HOSTNAMES);      // done below
+		}
+
 		bool force_refreshing = false;
 		if(get_and_clear_event(RERESOLVE_HOSTNAMES_FORCE))
 		{
@@ -1147,7 +1252,7 @@ void *DNSclient_thread(void *val)
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)
-			resolveClients(false, force_refreshing);
+			have_unresolved_clients = resolveClients(false, force_refreshing);
 
 			// Intermediate cancellation-point
 			if(killed)

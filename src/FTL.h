@@ -80,6 +80,10 @@
 // Default: 3600 (once every hour)
 #define RERESOLVE_INTERVAL 3600
 
+// Interval for retrying unresolved client host names [seconds]
+// Default: 300 (every 5 minutes)
+#define RERESOLVE_UNRESOLVED_INTERVAL 300
+
 // Privacy mode constants
 #define HIDDEN_DOMAIN "hidden"
 #define HIDDEN_CLIENT "0.0.0.0"
